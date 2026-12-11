@@ -15,7 +15,7 @@ use parking_lot::{Mutex, RwLock};
 use super::{conv, descriptor::DescriptorCounts, RawTlasInstance};
 use crate::TlasInstance;
 
-// E3-D2B diagnostic-only instrumentation (PowerVR effects strips device-lost isolation).
+// E3-D2C diagnostic-only instrumentation (PowerVR effects strips device-lost isolation).
 // Gated to target pipeline label only; no shader/pipeline/sync behavior changes.
 static PIPELINE_DIAG_NEXT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
@@ -709,8 +709,8 @@ impl super::Device {
         let diag_enabled = matches!(diag, Some((ctx, _, _)) if ctx.enabled);
         if diag_enabled {
             if let Some((ctx, stage, entry)) = diag {
-                log::info!(
-                    "[E3-D2B] diag=pipeline_stage event=VK_CREATE_SHADER_MODULE_BEGIN attempt={} label={} stage={:?} entry={} ts_us={} spv_words={}",
+                log::warn!(
+                    "[E3-D2C] diag=pipeline_stage event=VK_CREATE_SHADER_MODULE_BEGIN attempt={} label={} stage={:?} entry={} ts_us={} spv_words={}",
                     ctx.id, ctx.label, stage, entry, ctx.us(), spv.len()
                 );
             }
@@ -725,8 +725,8 @@ impl super::Device {
             Ok(raw) => {
                 if diag_enabled {
                     if let Some((ctx, stage, entry)) = diag {
-                        log::info!(
-                            "[E3-D2B] diag=pipeline_stage event=VK_CREATE_SHADER_MODULE_END status=OK attempt={} label={} stage={:?} entry={} ts_us={} dur_us={} vk_result=SUCCESS",
+                        log::warn!(
+                            "[E3-D2C] diag=pipeline_stage event=VK_CREATE_SHADER_MODULE_END status=OK attempt={} label={} stage={:?} entry={} ts_us={} dur_us={} vk_result=SUCCESS",
                             ctx.id, ctx.label, stage, entry, ctx.us(), dur_us
                         );
                     }
@@ -736,8 +736,8 @@ impl super::Device {
             Err(err) => {
                 if diag_enabled {
                     if let Some((ctx, stage, entry)) = diag {
-                        log::error!(
-                            "[E3-D2B] diag=pipeline_stage event=VK_CREATE_SHADER_MODULE_ERR status=ERR attempt={} label={} stage={:?} entry={} ts_us={} dur_us={} vk_result={:?}",
+                        log::warn!(
+                            "[E3-D2C] diag=pipeline_stage event=VK_CREATE_SHADER_MODULE_ERR status=ERR attempt={} label={} stage={:?} entry={} ts_us={} dur_us={} vk_result={:?}",
                             ctx.id, ctx.label, stage, entry, ctx.us(), dur_us, err
                         );
                     }
@@ -843,8 +843,8 @@ impl super::Device {
                 let diag_enabled = diag.map(|c| c.enabled).unwrap_or(false);
                 if diag_enabled {
                     if let Some(ctx) = diag {
-                        log::info!(
-                            "[E3-D2B] diag=pipeline_stage event=WRITE_VEC_BEGIN attempt={} label={} stage={:?} entry={} ts_us={}",
+                        log::warn!(
+                            "[E3-D2C] diag=pipeline_stage event=WRITE_VEC_BEGIN attempt={} label={} stage={:?} entry={} ts_us={}",
                             ctx.id, ctx.label, naga_stage, stage.entry_point, ctx.us()
                         );
                     }
@@ -859,8 +859,8 @@ impl super::Device {
                     Ok(spv) => {
                         if diag_enabled {
                             if let Some(ctx) = diag {
-                                log::info!(
-                                    "[E3-D2B] diag=pipeline_stage event=WRITE_VEC_END status=OK attempt={} label={} stage={:?} entry={} ts_us={} dur_us={} spv_words={}",
+                                log::warn!(
+                                    "[E3-D2C] diag=pipeline_stage event=WRITE_VEC_END status=OK attempt={} label={} stage={:?} entry={} ts_us={} dur_us={} spv_words={}",
                                     ctx.id, ctx.label, naga_stage, stage.entry_point, ctx.us(), write_dur_us, spv.len()
                                 );
                             }
@@ -870,8 +870,8 @@ impl super::Device {
                     Err(e) => {
                         if diag_enabled {
                             if let Some(ctx) = diag {
-                                log::error!(
-                                    "[E3-D2B] diag=pipeline_stage event=WRITE_VEC_ERR status=ERR attempt={} label={} stage={:?} entry={} ts_us={} dur_us={} err={}",
+                                log::warn!(
+                                    "[E3-D2C] diag=pipeline_stage event=WRITE_VEC_ERR status=ERR attempt={} label={} stage={:?} entry={} ts_us={} dur_us={} err={}",
                                     ctx.id, ctx.label, naga_stage, stage.entry_point, ctx.us(), write_dur_us, e
                                 );
                             }
@@ -2039,8 +2039,8 @@ impl crate::Device for super::Device {
                     (mesh_stage.entry_point, task_stage.as_ref().map(|s| s.entry_point).unwrap_or("<none>"))
                 }
             };
-            log::info!(
-                "[E3-D2B] diag=pipeline_stage event=PIPELINE_CREATE_BEGIN attempt={} label={} vs_entry={} fs_entry={} ts_us=0",
+            log::warn!(
+                "[E3-D2C] diag=pipeline_stage event=PIPELINE_CREATE_BEGIN attempt={} label={} vs_entry={} fs_entry={} ts_us=0",
                 diag_ctx.id, diag_ctx.label, vs_entry, fs_entry
             );
         }
@@ -2283,8 +2283,8 @@ impl crate::Device for super::Device {
             .unwrap_or(vk::PipelineCache::null());
 
         if diag_ctx.enabled {
-            log::info!(
-                "[E3-D2B] diag=pipeline_stage event=VK_CREATE_GRAPHICS_PIPELINES_BEGIN attempt={} label={} ts_us={} stages={}",
+            log::warn!(
+                "[E3-D2C] diag=pipeline_stage event=VK_CREATE_GRAPHICS_PIPELINES_BEGIN attempt={} label={} ts_us={} stages={}",
                 diag_ctx.id, diag_ctx.label, diag_ctx.us(), stages.len()
             );
         }
@@ -2299,8 +2299,8 @@ impl crate::Device for super::Device {
         let mut raw_vec = match gp_result {
             Ok(v) => {
                 if diag_ctx.enabled {
-                    log::info!(
-                        "[E3-D2B] diag=pipeline_stage event=VK_CREATE_GRAPHICS_PIPELINES_END status=OK attempt={} label={} ts_us={} dur_us={} vk_result=SUCCESS",
+                    log::warn!(
+                        "[E3-D2C] diag=pipeline_stage event=VK_CREATE_GRAPHICS_PIPELINES_END status=OK attempt={} label={} ts_us={} dur_us={} vk_result=SUCCESS",
                         diag_ctx.id, diag_ctx.label, diag_ctx.us(), gp_dur_us
                     );
                 }
@@ -2309,7 +2309,7 @@ impl crate::Device for super::Device {
             Err((_, e)) => {
                 if diag_ctx.enabled {
                     log::error!(
-                        "[E3-D2B] diag=pipeline_stage event=VK_CREATE_GRAPHICS_PIPELINES_ERR status=ERR attempt={} label={} ts_us={} dur_us={} vk_result={:?}",
+                        "[E3-D2C] diag=pipeline_stage event=VK_CREATE_GRAPHICS_PIPELINES_ERR status=ERR attempt={} label={} ts_us={} dur_us={} vk_result={:?}",
                         diag_ctx.id, diag_ctx.label, diag_ctx.us(), gp_dur_us, e
                     );
                 }
@@ -2354,8 +2354,8 @@ impl crate::Device for super::Device {
         self.counters.render_pipelines.add(1);
 
         if diag_ctx.enabled {
-            log::info!(
-                "[E3-D2B] diag=pipeline_stage event=PIPELINE_CREATE_END status=OK attempt={} label={} ts_us={} total_dur_us={}",
+            log::warn!(
+                "[E3-D2C] diag=pipeline_stage event=PIPELINE_CREATE_END status=OK attempt={} label={} ts_us={} total_dur_us={}",
                 diag_ctx.id, diag_ctx.label, diag_ctx.us(), diag_ctx.t0.elapsed().as_micros()
             );
         }
