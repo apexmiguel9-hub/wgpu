@@ -15,6 +15,35 @@ use parking_lot::{Mutex, RwLock};
 use super::{conv, descriptor::DescriptorCounts, RawTlasInstance};
 use crate::TlasInstance;
 
+// E3-D2B diagnostic-only instrumentation (PowerVR effects strips device-lost isolation).
+// Gated to target pipeline label only; no shader/pipeline/sync behavior changes.
+static PIPELINE_DIAG_NEXT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+#[derive(Clone, Copy)]
+struct PipelineDiagCtx<'a> {
+    id: u64,
+    label: &'a str,
+    t0: std::time::Instant,
+    enabled: bool,
+}
+
+impl<'a> PipelineDiagCtx<'a> {
+    fn new(label: Option<&'a str>) -> Self {
+        let label = label.unwrap_or("<none>");
+        let enabled = label == "effects strips";
+        Self {
+            id: PIPELINE_DIAG_NEXT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            label,
+            t0: std::time::Instant::now(),
+            enabled,
+        }
+    }
+    #[inline(always)]
+    fn us(&self) -> u128 {
+        self.t0.elapsed().as_micros()
+    }
+}
+
 impl super::DeviceShared {
     /// Set the name of `object` to `name`.
     ///
@@ -671,23 +700,56 @@ impl super::Device {
         &self,
         spv: &[u32],
         label: &crate::Label<'_>,
+        diag: Option<(&PipelineDiagCtx<'_>, naga::ShaderStage, &str)>,
     ) -> Result<vk::ShaderModule, crate::DeviceError> {
         let vk_info = vk::ShaderModuleCreateInfo::default()
             .flags(vk::ShaderModuleCreateFlags::empty())
             .code(spv);
 
-        let raw = unsafe {
-            profiling::scope!("vkCreateShaderModule");
-            self.shared
-                .raw
-                .create_shader_module(&vk_info, None)
-                .map_err(map_err)?
-        };
-        fn map_err(err: vk::Result) -> crate::DeviceError {
-            // We don't use VK_NV_glsl_shader
-            // VK_ERROR_INVALID_SHADER_NV
-            super::map_host_device_oom_err(err)
+        let diag_enabled = matches!(diag, Some((ctx, _, _)) if ctx.enabled);
+        if diag_enabled {
+            if let Some((ctx, stage, entry)) = diag {
+                log::info!(
+                    "[E3-D2B] diag=pipeline_stage event=VK_CREATE_SHADER_MODULE_BEGIN attempt={} label={} stage={:?} entry={} ts_us={} spv_words={}",
+                    ctx.id, ctx.label, stage, entry, ctx.us(), spv.len()
+                );
+            }
         }
+        let t0 = if diag_enabled { Some(std::time::Instant::now()) } else { None };
+        let result = unsafe {
+            profiling::scope!("vkCreateShaderModule");
+            self.shared.raw.create_shader_module(&vk_info, None)
+        };
+        let dur_us = t0.map(|t| t.elapsed().as_micros()).unwrap_or(0);
+        let raw = match result {
+            Ok(raw) => {
+                if diag_enabled {
+                    if let Some((ctx, stage, entry)) = diag {
+                        log::info!(
+                            "[E3-D2B] diag=pipeline_stage event=VK_CREATE_SHADER_MODULE_END status=OK attempt={} label={} stage={:?} entry={} ts_us={} dur_us={} vk_result=SUCCESS",
+                            ctx.id, ctx.label, stage, entry, ctx.us(), dur_us
+                        );
+                    }
+                }
+                raw
+            }
+            Err(err) => {
+                if diag_enabled {
+                    if let Some((ctx, stage, entry)) = diag {
+                        log::error!(
+                            "[E3-D2B] diag=pipeline_stage event=VK_CREATE_SHADER_MODULE_ERR status=ERR attempt={} label={} stage={:?} entry={} ts_us={} dur_us={} vk_result={:?}",
+                            ctx.id, ctx.label, stage, entry, ctx.us(), dur_us, err
+                        );
+                    }
+                }
+                fn map_err(err: vk::Result) -> crate::DeviceError {
+                    // We don't use VK_NV_glsl_shader
+                    // VK_ERROR_INVALID_SHADER_NV
+                    super::map_host_device_oom_err(err)
+                }
+                return Err(map_err(err));
+            }
+        };
 
         if let Some(label) = label {
             unsafe { self.shared.set_object_name(raw, label) };
@@ -701,6 +763,7 @@ impl super::Device {
         stage: &crate::ProgrammableStage<super::ShaderModule>,
         naga_stage: naga::ShaderStage,
         binding_map: &naga::back::spv::BindingMap,
+        diag: Option<&PipelineDiagCtx<'_>>,
     ) -> Result<CompiledStage, crate::PipelineError> {
         let stage_flags = crate::auxil::map_naga_stage(naga_stage);
         let vk_module = match *stage.module {
@@ -777,12 +840,46 @@ impl super::Device {
                     crate::PipelineError::PipelineConstants(stage_flags, format!("{e}"))
                 })?;
 
-                let spv = {
+                let diag_enabled = diag.map(|c| c.enabled).unwrap_or(false);
+                if diag_enabled {
+                    if let Some(ctx) = diag {
+                        log::info!(
+                            "[E3-D2B] diag=pipeline_stage event=WRITE_VEC_BEGIN attempt={} label={} stage={:?} entry={} ts_us={}",
+                            ctx.id, ctx.label, naga_stage, stage.entry_point, ctx.us()
+                        );
+                    }
+                }
+                let t_write = if diag_enabled { Some(std::time::Instant::now()) } else { None };
+                let spv_result = {
                     profiling::scope!("naga::spv::write_vec");
                     naga::back::spv::write_vec(&module, &info, options, Some(&pipeline_options))
-                }
-                .map_err(|e| crate::PipelineError::Linkage(stage_flags, format!("{e}")))?;
-                self.create_shader_module_impl(&spv, &None)?
+                };
+                let write_dur_us = t_write.map(|t| t.elapsed().as_micros()).unwrap_or(0);
+                let spv = match spv_result {
+                    Ok(spv) => {
+                        if diag_enabled {
+                            if let Some(ctx) = diag {
+                                log::info!(
+                                    "[E3-D2B] diag=pipeline_stage event=WRITE_VEC_END status=OK attempt={} label={} stage={:?} entry={} ts_us={} dur_us={} spv_words={}",
+                                    ctx.id, ctx.label, naga_stage, stage.entry_point, ctx.us(), write_dur_us, spv.len()
+                                );
+                            }
+                        }
+                        spv
+                    }
+                    Err(e) => {
+                        if diag_enabled {
+                            if let Some(ctx) = diag {
+                                log::error!(
+                                    "[E3-D2B] diag=pipeline_stage event=WRITE_VEC_ERR status=ERR attempt={} label={} stage={:?} entry={} ts_us={} dur_us={} err={}",
+                                    ctx.id, ctx.label, naga_stage, stage.entry_point, ctx.us(), write_dur_us, e
+                                );
+                            }
+                        }
+                        return Err(crate::PipelineError::Linkage(stage_flags, format!("{e}")));
+                    }
+                };
+                self.create_shader_module_impl(&spv, &None, diag.map(|ctx| (ctx, naga_stage, stage.entry_point)))?
             }
         };
 
@@ -1896,10 +1993,10 @@ impl crate::Device for super::Device {
                     None,
                 )
                 .map_err(|e| crate::ShaderError::Compilation(format!("{e}")))?;
-                super::ShaderModule::Raw(self.create_shader_module_impl(&spv, &desc.label)?)
+                super::ShaderModule::Raw(self.create_shader_module_impl(&spv, &desc.label, None)?)
             }
             crate::ShaderInput::SpirV(data) => {
-                super::ShaderModule::Raw(self.create_shader_module_impl(data, &desc.label)?)
+                super::ShaderModule::Raw(self.create_shader_module_impl(data, &desc.label, None)?)
             }
             crate::ShaderInput::MetalLib { .. }
             | crate::ShaderInput::Msl { .. }
@@ -1932,6 +2029,21 @@ impl crate::Device for super::Device {
             super::PipelineCache,
         >,
     ) -> Result<super::RenderPipeline, crate::PipelineError> {
+        let diag_ctx = PipelineDiagCtx::new(desc.label.as_deref());
+        if diag_ctx.enabled {
+            let (vs_entry, fs_entry) = match &desc.vertex_processor {
+                crate::VertexProcessor::Standard { vertex_stage, .. } => {
+                    (vertex_stage.entry_point, desc.fragment_stage.as_ref().map(|s| s.entry_point).unwrap_or("<none>"))
+                }
+                crate::VertexProcessor::Mesh { task_stage, mesh_stage } => {
+                    (mesh_stage.entry_point, task_stage.as_ref().map(|s| s.entry_point).unwrap_or("<none>"))
+                }
+            };
+            log::info!(
+                "[E3-D2B] diag=pipeline_stage event=PIPELINE_CREATE_BEGIN attempt={} label={} vs_entry={} fs_entry={} ts_us=0",
+                diag_ctx.id, diag_ctx.label, vs_entry, fs_entry
+            );
+        }
         let dynamic_states = [
             vk::DynamicState::VIEWPORT,
             vk::DynamicState::SCISSOR,
@@ -1996,6 +2108,7 @@ impl crate::Device for super::Device {
                     vertex_stage,
                     naga::ShaderStage::Vertex,
                     &desc.layout.binding_map,
+                    Some(&diag_ctx),
                 )?);
                 stages.push(compiled_vs.as_ref().unwrap().create_info);
             }
@@ -2008,6 +2121,7 @@ impl crate::Device for super::Device {
                         t,
                         naga::ShaderStage::Task,
                         &desc.layout.binding_map,
+                        Some(&diag_ctx),
                     )?);
                     stages.push(compiled_ts.as_ref().unwrap().create_info);
                 }
@@ -2015,6 +2129,7 @@ impl crate::Device for super::Device {
                     mesh_stage,
                     naga::ShaderStage::Mesh,
                     &desc.layout.binding_map,
+                    Some(&diag_ctx),
                 )?);
                 stages.push(compiled_ms.as_ref().unwrap().create_info);
             }
@@ -2025,6 +2140,7 @@ impl crate::Device for super::Device {
                     stage,
                     naga::ShaderStage::Fragment,
                     &desc.layout.binding_map,
+                    Some(&diag_ctx),
                 )?;
                 stages.push(compiled.create_info);
                 Some(compiled)
@@ -2166,14 +2282,39 @@ impl crate::Device for super::Device {
             .map(|it| it.raw)
             .unwrap_or(vk::PipelineCache::null());
 
-        let mut raw_vec = {
+        if diag_ctx.enabled {
+            log::info!(
+                "[E3-D2B] diag=pipeline_stage event=VK_CREATE_GRAPHICS_PIPELINES_BEGIN attempt={} label={} ts_us={} stages={}",
+                diag_ctx.id, diag_ctx.label, diag_ctx.us(), stages.len()
+            );
+        }
+        let t_gp = if diag_ctx.enabled { Some(std::time::Instant::now()) } else { None };
+        let gp_result = unsafe {
             profiling::scope!("vkCreateGraphicsPipelines");
-            unsafe {
-                self.shared
-                    .raw
-                    .create_graphics_pipelines(pipeline_cache, &vk_infos, None)
-                    .map_err(|(_, e)| super::map_pipeline_err(e))
-            }?
+            self.shared
+                .raw
+                .create_graphics_pipelines(pipeline_cache, &vk_infos, None)
+        };
+        let gp_dur_us = t_gp.map(|t| t.elapsed().as_micros()).unwrap_or(0);
+        let mut raw_vec = match gp_result {
+            Ok(v) => {
+                if diag_ctx.enabled {
+                    log::info!(
+                        "[E3-D2B] diag=pipeline_stage event=VK_CREATE_GRAPHICS_PIPELINES_END status=OK attempt={} label={} ts_us={} dur_us={} vk_result=SUCCESS",
+                        diag_ctx.id, diag_ctx.label, diag_ctx.us(), gp_dur_us
+                    );
+                }
+                v
+            }
+            Err((_, e)) => {
+                if diag_ctx.enabled {
+                    log::error!(
+                        "[E3-D2B] diag=pipeline_stage event=VK_CREATE_GRAPHICS_PIPELINES_ERR status=ERR attempt={} label={} ts_us={} dur_us={} vk_result={:?}",
+                        diag_ctx.id, diag_ctx.label, diag_ctx.us(), gp_dur_us, e
+                    );
+                }
+                return Err(super::map_pipeline_err(e).into());
+            }
         };
 
         let raw = raw_vec.pop().unwrap();
@@ -2212,6 +2353,13 @@ impl crate::Device for super::Device {
 
         self.counters.render_pipelines.add(1);
 
+        if diag_ctx.enabled {
+            log::info!(
+                "[E3-D2B] diag=pipeline_stage event=PIPELINE_CREATE_END status=OK attempt={} label={} ts_us={} total_dur_us={}",
+                diag_ctx.id, diag_ctx.label, diag_ctx.us(), diag_ctx.t0.elapsed().as_micros()
+            );
+        }
+
         Ok(super::RenderPipeline {
             raw,
             is_multiview: desc.multiview_mask.is_some(),
@@ -2236,6 +2384,7 @@ impl crate::Device for super::Device {
             &desc.stage,
             naga::ShaderStage::Compute,
             &desc.layout.binding_map,
+            None,
         )?;
 
         let vk_infos = [{
@@ -2294,6 +2443,7 @@ impl crate::Device for super::Device {
             &desc.ray_generation,
             naga::ShaderStage::RayGeneration,
             &desc.layout.binding_map,
+            None,
         )?;
 
         groups.push(
@@ -2311,6 +2461,7 @@ impl crate::Device for super::Device {
             &desc.miss,
             naga::ShaderStage::Miss,
             &desc.layout.binding_map,
+            None,
         )?;
 
         groups.push(
@@ -2333,6 +2484,7 @@ impl crate::Device for super::Device {
                 &group.closest_hit,
                 naga::ShaderStage::ClosestHit,
                 &desc.layout.binding_map,
+                None,
             )?;
 
             let closest_idx = stages.len();
@@ -2354,6 +2506,7 @@ impl crate::Device for super::Device {
                     any_hit,
                     naga::ShaderStage::AnyHit,
                     &desc.layout.binding_map,
+                    None,
                 )?;
 
                 let any_idx = stages.len();
